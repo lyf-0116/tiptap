@@ -5,7 +5,11 @@ import React, { forwardRef } from 'react'
 import ReactDOM from 'react-dom'
 import { useSyncExternalStore } from 'use-sync-external-store/shim/index.js'
 
-import type { ContentComponent, EditorWithContentComponent } from './Editor.js'
+import type {
+  ContentComponent,
+  ContentRendererStore,
+  EditorWithContentComponent,
+} from './Editor.js'
 import { handleMobileEnter } from './handleMobileEnter.js'
 import type { ReactRenderer } from './ReactRenderer.js'
 
@@ -28,16 +32,36 @@ const mergeRefs = <T extends HTMLDivElement>(
 /**
  * This component renders all of the editor's node views.
  */
+const Portal: React.FC<{ contentComponent: ContentComponent; id: string }> = React.memo(
+  ({ contentComponent, id }) => {
+    const store = contentComponent.getRendererStore(id)
+    const renderer = useSyncExternalStore(
+      store.subscribe,
+      store.getSnapshot,
+      store.getServerSnapshot,
+    )
+
+    return renderer ?? null
+  },
+)
+
+Portal.displayName = 'Portal'
+
 const Portals: React.FC<{ contentComponent: ContentComponent }> = ({ contentComponent }) => {
-  // For performance reasons, we render the node view portals on state changes only
+  // Structural changes only. Each portal subscribes to its own renderer.
   const renderers = useSyncExternalStore(
     contentComponent.subscribe,
     contentComponent.getSnapshot,
     contentComponent.getServerSnapshot,
   )
 
-  // This allows us to directly render the portals without any additional wrapper
-  return <>{Object.values(renderers)}</>
+  return (
+    <>
+      {Object.keys(renderers).map(id => (
+        <Portal key={id} contentComponent={contentComponent} id={id} />
+      ))}
+    </>
+  )
 }
 
 export interface EditorContentProps extends HTMLProps<HTMLDivElement> {
@@ -46,11 +70,19 @@ export interface EditorContentProps extends HTMLProps<HTMLDivElement> {
 }
 
 export function createContentComponent(): ContentComponent {
+  type RendererSubscribers = {
+    subscribers: Set<() => void>
+    isNotificationQueued: boolean
+  }
+
   const subscribers = new Set<() => void>()
-  let renderers: Record<string, React.ReactPortal> = {}
+  const renderers = new Map<string, React.ReactPortal>()
+  const rendererSubscribers = new Map<string, RendererSubscribers>()
+  const rendererStores = new Map<string, ContentRendererStore>()
+  let snapshot: Record<string, React.ReactPortal> = {}
   let isNotificationQueued = false
 
-  const notifySubscribers = () => {
+  const notifyStructure = () => {
     if (isNotificationQueued || !subscribers.size) {
       return
     }
@@ -61,6 +93,49 @@ export function createContentComponent(): ContentComponent {
       isNotificationQueued = false
       subscribers.forEach(subscriber => subscriber())
     })
+  }
+
+  const notifyRenderer = (id: string) => {
+    const entry = rendererSubscribers.get(id)
+
+    if (!entry || entry.isNotificationQueued || !entry.subscribers.size) {
+      return
+    }
+
+    entry.isNotificationQueued = true
+
+    queueMicrotask(() => {
+      entry.isNotificationQueued = false
+      entry.subscribers.forEach(subscriber => subscriber())
+    })
+  }
+
+  const subscribeRenderer = (id: string, callback: () => void) => {
+    let entry = rendererSubscribers.get(id)
+
+    if (!entry) {
+      entry = {
+        subscribers: new Set<() => void>(),
+        isNotificationQueued: false,
+      }
+      rendererSubscribers.set(id, entry)
+    }
+
+    const currentEntry = entry
+
+    currentEntry.subscribers.add(callback)
+
+    return () => {
+      currentEntry.subscribers.delete(callback)
+
+      if (!currentEntry.subscribers.size) {
+        rendererSubscribers.delete(id)
+
+        if (!renderers.has(id)) {
+          rendererStores.delete(id)
+        }
+      }
+    }
   }
 
   return {
@@ -74,31 +149,65 @@ export function createContentComponent(): ContentComponent {
       }
     },
     getSnapshot() {
-      return renderers
+      return snapshot
     },
     getServerSnapshot() {
-      return renderers
+      return snapshot
     },
     /**
      * Adds a new NodeView Renderer to the editor.
      */
     setRenderer(id: string, renderer: ReactRenderer) {
-      renderers = {
-        ...renderers,
-        [id]: ReactDOM.createPortal(renderer.reactElement, renderer.element, id),
+      const portal = ReactDOM.createPortal(renderer.reactElement, renderer.element, id)
+      const isNewRenderer = !renderers.has(id)
+
+      renderers.set(id, portal)
+
+      if (!isNewRenderer) {
+        // Keep the structural snapshot stable, but expose the latest portal.
+        snapshot[id] = portal
+      } else {
+        snapshot = {
+          ...snapshot,
+          [id]: portal,
+        }
+        notifyStructure()
       }
 
-      notifySubscribers()
+      notifyRenderer(id)
     },
     /**
      * Removes a NodeView Renderer from the editor.
      */
     removeRenderer(id: string) {
-      const nextRenderers = { ...renderers }
+      if (!renderers.delete(id)) {
+        return
+      }
 
-      delete nextRenderers[id]
-      renderers = nextRenderers
-      notifySubscribers()
+      snapshot = { ...snapshot }
+      delete snapshot[id]
+      notifyStructure()
+    },
+    subscribeRenderer,
+    getRendererSnapshot(id) {
+      return renderers.get(id)
+    },
+    getServerRendererSnapshot(id) {
+      return renderers.get(id)
+    },
+    getRendererStore(id) {
+      let store = rendererStores.get(id)
+
+      if (!store) {
+        store = {
+          subscribe: callback => subscribeRenderer(id, callback),
+          getSnapshot: () => renderers.get(id),
+          getServerSnapshot: () => renderers.get(id),
+        }
+        rendererStores.set(id, store)
+      }
+
+      return store
     },
   }
 }

@@ -1,3 +1,4 @@
+import { deepEqual } from 'fast-equals'
 import type {
   DecorationWithType,
   Editor,
@@ -80,6 +81,8 @@ export class ReactNodeView<
    */
   private currentPos: number | undefined
 
+  private nodeAttrsSnapshot!: Record<string, any>
+
   private nodeSelected = false
 
   /**
@@ -101,6 +104,7 @@ export class ReactNodeView<
 
   constructor(component: Component, props: NodeViewRendererProps, options?: Partial<Options>) {
     super(component, props, options)
+    this.nodeAttrsSnapshot = { ...this.node.attrs }
 
     if (!this.node.isLeaf) {
       if (this.options.contentDOMElementTag) {
@@ -295,6 +299,7 @@ export class ReactNodeView<
       this.node = node
       this.decorations = decorations
       this.innerDecorations = innerDecorations
+      this.nodeAttrsSnapshot = { ...node.attrs }
       this.currentPos = this.getPos()
 
       return this.options.update({
@@ -314,16 +319,13 @@ export class ReactNodeView<
       })
     }
 
-    const nodeChanged = node !== this.node
+    const attrsChanged = !deepEqual(this.nodeAttrsSnapshot, node.attrs)
+    this.nodeAttrsSnapshot = { ...node.attrs }
 
-    // Node reference unchanged — only decorations may have changed.
-    // ProseMirror renders decorations independently on the contentDOM,
-    // and the getPos closure (bound in mount()) calls through to
-    // ProseMirror's position function at call time, so it is always
-    // current. Update internal refs and skip the React re-render.
-    // Keep currentPos unchanged here so the editor update listener can
-    // still detect and publish a position shift for tracked node views.
-    if (!nodeChanged) {
+    // Only attributes affect the React render. The getPos closure bound in
+    // mount() reads ProseMirror's current position, so position shifts do not
+    // need a React update unless trackNodeViewPosition is enabled.
+    if (!attrsChanged) {
       this.node = node
       this.decorations = decorations
       this.innerDecorations = innerDecorations

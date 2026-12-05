@@ -9,7 +9,7 @@ import type {
 } from 'react'
 import { version as reactVersion } from 'react'
 
-import type { EditorWithContentComponent } from './Editor.js'
+import type { ContentComponent, EditorWithContentComponent } from './Editor.js'
 
 /**
  * Check if a component is a class component.
@@ -102,6 +102,35 @@ function isReact19Plus(): boolean {
   return false
 }
 
+function haveSameProps(previous: Record<string, any>, next: Record<string, any>) {
+  const previousKeys = Object.keys(previous)
+  const nextKeys = Object.keys(next)
+
+  if (previousKeys.length !== nextKeys.length) {
+    return false
+  }
+
+  for (const key of previousKeys) {
+    if (!(key in next) || previous[key] !== next[key]) {
+      return false
+    }
+  }
+
+  return true
+}
+
+function mergeClassNames(baseClassName: string, className: string) {
+  const classNames = new Set<string>()
+
+  for (const name of `${baseClassName} ${className}`.split(/\s+/)) {
+    if (name) {
+      classNames.add(name)
+    }
+  }
+
+  return Array.from(classNames).join(' ')
+}
+
 export interface ReactRendererOptions {
   /**
    * The editor instance.
@@ -163,6 +192,16 @@ export class ReactRenderer<R = unknown, P extends Record<string, any> = object> 
 
   ref: R | null = null
 
+  private baselineAttributes = new Map<string, string>()
+
+  private appliedAttributes = new Map<string, string>()
+
+  private publishedContentComponent: ContentComponent | null = null
+
+  private refCallback = (ref: R) => {
+    this.ref = ref
+  }
+
   /**
    * Flag to track if the renderer has been destroyed, preventing queued or asynchronous renders from executing after teardown.
    */
@@ -184,6 +223,10 @@ export class ReactRenderer<R = unknown, P extends Record<string, any> = object> 
 
     if (className) {
       this.element.classList.add(...className.split(' '))
+    }
+
+    for (const name of this.element.getAttributeNames()) {
+      this.baselineAttributes.set(name, this.element.getAttribute(name) ?? '')
     }
 
     if (this.editor.isEditorContentInitialized) {
@@ -224,14 +267,23 @@ export class ReactRenderer<R = unknown, P extends Record<string, any> = object> 
     // Only assign our own ref if allowed
     if (!elementProps.ref && (isReact19 || componentCanReceiveRef)) {
       // @ts-ignore - Setting ref prop for compatible components
-      elementProps.ref = (ref: R) => {
-        this.ref = ref
-      }
+      elementProps.ref = this.refCallback
     }
 
-    this.reactElement = <Component {...elementProps} />
+    const reactElement = <Component {...elementProps} />
+    const elementChanged =
+      !isReactElement(this.reactElement) ||
+      !haveSameProps(this.reactElement.props as Record<string, any>, elementProps)
 
-    editor?.contentComponent?.setRenderer(this.id, this)
+    this.reactElement = reactElement
+
+    if (
+      editor?.contentComponent &&
+      (elementChanged || editor.contentComponent !== this.publishedContentComponent)
+    ) {
+      this.publishedContentComponent = editor.contentComponent
+      editor.contentComponent.setRenderer(this.id, this)
+    }
   }
 
   /**
@@ -292,8 +344,47 @@ export class ReactRenderer<R = unknown, P extends Record<string, any> = object> 
    * Update the attributes of the element that holds the React component.
    */
   updateAttributes(attributes: Record<string, string>): void {
-    Object.keys(attributes).forEach(key => {
-      this.element.setAttribute(key, attributes[key])
-    })
+    const nextAttributes = new Map<string, string>()
+
+    for (const [key, value] of Object.entries(attributes)) {
+      if (value !== null && value !== undefined) {
+        nextAttributes.set(key, String(value))
+      }
+    }
+
+    for (const key of this.appliedAttributes.keys()) {
+      if (!nextAttributes.has(key)) {
+        this.restoreAttribute(key)
+      }
+    }
+
+    for (const [key, value] of nextAttributes) {
+      if (key === 'class') {
+        this.element.className = mergeClassNames(this.baselineAttributes.get('class') ?? '', value)
+      } else {
+        this.element.setAttribute(key, value)
+      }
+    }
+
+    this.appliedAttributes = nextAttributes
   }
+
+  private restoreAttribute(key: string) {
+    if (key === 'class') {
+      this.element.className = this.baselineAttributes.get('class') ?? ''
+      return
+    }
+
+    const baselineValue = this.baselineAttributes.get(key)
+
+    if (baselineValue === undefined) {
+      this.element.removeAttribute(key)
+    } else {
+      this.element.setAttribute(key, baselineValue)
+    }
+  }
+}
+
+function isReactElement(element: ReactNode): element is { props: Record<string, any> } {
+  return !!element && typeof element === 'object' && 'props' in element
 }

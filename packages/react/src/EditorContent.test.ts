@@ -36,4 +36,43 @@ describe('createContentComponent', () => {
 
     expect(subscriber).toHaveBeenCalledTimes(2)
   })
+
+  it('notifies only the renderer whose entry changed', async () => {
+    const contentComponent = createContentComponent()
+    const structuralSubscriber = vi.fn()
+    const firstSubscriber = vi.fn()
+    const secondSubscriber = vi.fn()
+
+    contentComponent.subscribe(structuralSubscriber)
+    contentComponent.setRenderer('first', createRenderer('first'))
+    contentComponent.setRenderer('second', createRenderer('second'))
+
+    await Promise.resolve()
+
+    expect(structuralSubscriber).toHaveBeenCalledTimes(1)
+
+    contentComponent.subscribeRenderer('first', firstSubscriber)
+    contentComponent.subscribeRenderer('second', secondSubscriber)
+
+    contentComponent.setRenderer('first', createRenderer('first updated'))
+
+    await Promise.resolve()
+
+    expect(firstSubscriber).toHaveBeenCalledTimes(1)
+    expect(secondSubscriber).not.toHaveBeenCalled()
+    expect(structuralSubscriber).toHaveBeenCalledTimes(1)
+    expect(contentComponent.getRendererSnapshot('first')?.key).toBe('first')
+  })
+
+  it('does not notify when removing an unknown renderer', async () => {
+    const contentComponent = createContentComponent()
+    const subscriber = vi.fn()
+
+    contentComponent.subscribe(subscriber)
+    contentComponent.removeRenderer('missing')
+
+    await Promise.resolve()
+
+    expect(subscriber).not.toHaveBeenCalled()
+  })
 })
